@@ -1,0 +1,376 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { cartoonize } from './cartoon.js';
+
+const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+const BUCKET = 'puzzles';
+const MAX_SIDE = 1280;
+const MISS_PENALTY_MS = 2000;
+const $app = document.getElementById('app');
+
+const imgUrl = (id) => `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${id}.jpg`;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (ms) => (ms / 1000).toFixed(1) + 's';
+const $ = (id) => document.getElementById(id);
+
+function getName() { try { return localStorage.getItem('stm_name') || ''; } catch { return ''; } }
+function setName(n) { try { localStorage.setItem('stm_name', n); } catch { /* ignore */ } }
+
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2800);
+}
+
+const merlionImg = new Image();
+merlionImg.src = 'merlion.svg';
+const merlionReady = merlionImg.decode().catch(() => {});
+
+// ---------- router ----------
+let cleanup = null;
+function route() {
+  if (cleanup) { cleanup(); cleanup = null; }
+  window.scrollTo(0, 0);
+  const h = location.hash;
+  const m = h.match(/^#\/p\/([0-9a-f-]{36})/i);
+  if (m) return playView(m[1]);
+  if (h.startsWith('#/new')) return newView();
+  return homeView();
+}
+window.addEventListener('hashchange', route);
+route();
+
+// ---------- home ----------
+async function homeView() {
+  $app.innerHTML = `
+    <header class="hero">
+      <img src="merlion.svg" class="hero-logo" alt="">
+      <h1>Spot the Merlion</h1>
+      <p class="tag">Snap a photo. Hide a Merlion.<br>Who finds it fastest?</p>
+      <div class="cta">
+        <a class="btn primary big" href="#/new">📸 Hide a Merlion</a>
+        <button class="btn big" id="random">🎲 Find one now</button>
+      </div>
+    </header>
+    <section>
+      <h2>Fresh puzzles</h2>
+      <div class="grid" id="grid"><p class="muted">Loading…</p></div>
+    </section>
+    <section>
+      <h2>🏆 Fastest spotters</h2>
+      <ol class="board" id="board"><li class="muted">Loading…</li></ol>
+    </section>`;
+
+  const [pz, top] = await Promise.all([
+    sb.from('puzzles').select('id,creator,difficulty,created_at,finds(count)').eq('ready', true).order('created_at', { ascending: false }).limit(24),
+    sb.from('finds').select('nickname,time_ms,puzzle_id').order('time_ms').limit(10),
+  ]);
+  const grid = $('grid');
+  if (!grid) return;
+  const puzzles = pz.data || [];
+  if (pz.error) grid.innerHTML = `<p class="muted">Couldn't load puzzles right now.</p>`;
+  else if (!puzzles.length) grid.innerHTML = `<p class="muted">No puzzles yet — be the first to hide one!</p>`;
+  else grid.innerHTML = puzzles.map((p) => `
+      <a class="card" href="#/p/${p.id}">
+        <img loading="lazy" src="${imgUrl(p.id)}" alt="Puzzle by ${esc(p.creator)}">
+        <span><b>${esc(p.creator)}</b> · ${esc(p.difficulty)} · found ${p.finds?.[0]?.count ?? 0}×</span>
+      </a>`).join('');
+
+  $('random').onclick = () => {
+    if (puzzles.length) location.hash = '#/p/' + puzzles[Math.floor(Math.random() * puzzles.length)].id;
+    else location.hash = '#/new';
+  };
+  const rows = top.data || [];
+  $('board').innerHTML = rows.length
+    ? rows.map((f) => `<li><a href="#/p/${f.puzzle_id}">${esc(f.nickname)}</a><b>${fmt(f.time_ms)}</b></li>`).join('')
+    : `<li class="muted">Nobody yet — go set the record.</li>`;
+}
+
+// ---------- hide (create) ----------
+function newView() {
+  let diff = 'normal';
+  let photo = null;
+  let current = null; // { canvas, id, p }
+
+  $app.innerHTML = `
+    <a class="back" href="#/">← Home</a>
+    <h1>Hide a Merlion</h1>
+    <label class="field">Your name
+      <input id="name" maxlength="20" placeholder="Your name" value="${esc(getName())}">
+    </label>
+    <div class="field">Difficulty
+      <div class="seg" id="seg">
+        ${['easy', 'normal', 'hard'].map((d) => `<button type="button" data-d="${d}" class="${d === diff ? 'on' : ''}">${d[0].toUpperCase() + d.slice(1)}</button>`).join('')}
+      </div>
+    </div>
+    <label class="btn primary big file">📸 Take or choose a photo
+      <input type="file" id="file" accept="image/*">
+    </label>
+    <div id="stage"></div>`;
+
+  const stage = $('stage');
+  $('seg').onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    diff = b.dataset.d;
+    [...$('seg').children].forEach((x) => x.classList.toggle('on', x === b));
+    if (photo) hide();
+  };
+  $('file').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      photo = await loadImage(f);
+      await hide();
+    } catch (err) {
+      stage.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+    }
+  };
+
+  async function hide() {
+    stage.innerHTML = `<p class="muted">Cartoonizing &amp; hiding the Merlion…</p>`;
+    const name = $('name').value.trim() || 'Anonymous';
+    setName(name);
+    const { w, h } = fitSize(photo.naturalWidth || photo.width, photo.naturalHeight || photo.height);
+    const { data: p, error } = await sb.rpc('create_puzzle', { p_creator: name, p_aspect: w / h, p_difficulty: diff });
+    if (error || !p) { stage.innerHTML = `<p class="err">Couldn't create puzzle: ${esc(error?.message)}</p>`; return; }
+    await merlionReady;
+    await new Promise((r) => setTimeout(r, 30)); // let the "working" text paint
+    const canvas = compose(photo, w, h, p);
+    current = { canvas, id: p.id, p };
+
+    stage.innerHTML = `
+      <div class="pic-wrap" id="prev"></div>
+      <div class="row">
+        <button class="btn" id="peek">👀 Peek</button>
+        <button class="btn" id="again">🔀 Hide elsewhere</button>
+        <button class="btn primary" id="publish">🚀 Publish &amp; share</button>
+      </div>`;
+    const prev = $('prev');
+    prev.appendChild(canvas);
+    $('again').onclick = hide;
+    $('peek').onclick = () => {
+      if (prev.querySelector('.ring')) return;
+      const ring = ringAt(p.x, p.y, p.size);
+      prev.appendChild(ring);
+      setTimeout(() => ring.remove(), 1500);
+    };
+    $('publish').onclick = publish;
+  }
+
+  async function publish() {
+    const btn = $('publish');
+    btn.disabled = true;
+    btn.textContent = 'Uploading…';
+    const { canvas, id } = current;
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+    const up = await sb.storage.from(BUCKET).upload(`${id}.jpg`, blob, { contentType: 'image/jpeg', upsert: false });
+    if (up.error) { btn.disabled = false; btn.textContent = '🚀 Publish & share'; toast('Upload failed: ' + up.error.message); return; }
+    const rd = await sb.rpc('mark_ready', { p_id: id });
+    if (rd.error || !rd.data) { toast('Publish failed, try again'); btn.disabled = false; return; }
+
+    const link = `${location.origin}${location.pathname}#/p/${id}`;
+    stage.innerHTML = `
+      <div class="share">
+        <h2>Your Merlion is hidden! 🎉</h2>
+        <img id="qr" alt="QR code" class="qr">
+        <input class="link" readonly value="${esc(link)}">
+        <div class="row">
+          <button class="btn primary" id="copy">🔗 Copy link</button>
+          ${navigator.share ? '<button class="btn" id="native">📤 Share</button>' : ''}
+          <a class="btn" href="#/new" id="another">➕ Hide another</a>
+        </div>
+      </div>`;
+    $('copy').onclick = async () => { try { await navigator.clipboard.writeText(link); toast('Link copied!'); } catch { toast(link); } };
+    if ($('native')) $('native').onclick = () => navigator.share({ title: 'Spot the Merlion', text: 'Can you spot my hidden Merlion? 🦁', url: link }).catch(() => {});
+    $('another').onclick = (e) => { e.preventDefault(); route(); };
+    try {
+      const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
+      $('qr').src = await QR.toDataURL(link, { margin: 1, width: 240 });
+    } catch { $('qr')?.remove(); }
+  }
+}
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error("Couldn't read that image — try a JPG or PNG."));
+    im.src = url;
+  });
+}
+
+function fitSize(w, h) {
+  const s = Math.min(1, MAX_SIDE / Math.max(w, h));
+  return { w: Math.round(w * s), h: Math.round(h * s) };
+}
+
+function compose(photo, w, h, p) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(photo, 0, 0, w, h);
+
+  const mw = p.size * w, mh = mw * 1.2;
+  const cx = p.x * w, cy = p.y * h;
+
+  // Sample the surrounding colour so the Merlion blends into the scene.
+  const sx = Math.max(0, Math.round(cx - mw)), sy = Math.max(0, Math.round(cy - mh));
+  const sw = Math.max(1, Math.min(w - sx, Math.round(mw * 2))), sh = Math.max(1, Math.min(h - sy, Math.round(mh * 2)));
+  const px = ctx.getImageData(sx, sy, sw, sh).data;
+  let r = 0, g = 0, b = 0, k = 0;
+  for (let i = 0; i < px.length; i += 16) { r += px[i]; g += px[i + 1]; b += px[i + 2]; k++; }
+  r = Math.round(r / k); g = Math.round(g / k); b = Math.round(b / k);
+
+  const m = document.createElement('canvas');
+  m.width = Math.max(1, Math.ceil(mw)); m.height = Math.max(1, Math.ceil(mh));
+  const mc = m.getContext('2d');
+  mc.drawImage(merlionImg, 0, 0, m.width, m.height);
+  mc.globalCompositeOperation = 'source-atop';
+  mc.fillStyle = `rgba(${r},${g},${b},${p.tint})`;
+  mc.fillRect(0, 0, m.width, m.height);
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((p.rotation * Math.PI) / 180);
+  if (p.flip) ctx.scale(-1, 1);
+  ctx.drawImage(m, -mw / 2, -mh / 2, mw, mh);
+  ctx.restore();
+
+  // Cartoonize AFTER compositing so the Merlion shares the scene's style.
+  cartoonize(ctx, w, h);
+  return c;
+}
+
+function ringAt(x, y, size, cls = '') {
+  const ring = document.createElement('div');
+  ring.className = 'ring ' + cls;
+  ring.style.left = x * 100 + '%';
+  ring.style.top = y * 100 + '%';
+  ring.style.width = size * 160 + '%';
+  return ring;
+}
+
+// ---------- play (find) ----------
+async function playView(id) {
+  $app.innerHTML = `
+    <a class="back" href="#/">← Home</a>
+    <div class="hud"><span id="timer">0.0s</span><span id="miss"></span></div>
+    <div class="pic-wrap play" id="wrap">
+      <img id="pic" alt="Find the Merlion" class="veiled">
+      <div class="start" id="start">
+        <h2>Find the Merlion!</h2>
+        <p id="by" class="muted"></p>
+        <p>Tap it as fast as you can. Wrong taps cost +2s.</p>
+        <input id="name" maxlength="20" placeholder="Your name" value="${esc(getName())}">
+        <button class="btn primary big" id="go" disabled>Loading…</button>
+      </div>
+    </div>
+    <div id="after"></div>
+    <section>
+      <h2>Leaderboard</h2>
+      <ol class="board" id="board"><li class="muted">Loading…</li></ol>
+    </section>`;
+
+  let running = false, busy = false, misses = 0, t0 = 0, raf = 0, myName = '', myTime = -1;
+  const channel = sb.channel('finds-' + id)
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'finds', filter: `puzzle_id=eq.${id}` }, (payload) => {
+      const f = payload.new;
+      if (!(f.nickname === myName && f.time_ms === myTime)) toast(`⚡ ${f.nickname} just spotted it in ${fmt(f.time_ms)}`);
+      loadBoard();
+    })
+    .subscribe();
+  cleanup = () => { cancelAnimationFrame(raf); sb.removeChannel(channel); };
+
+  async function loadBoard() {
+    const { data } = await sb.from('finds').select('nickname,time_ms,misses').eq('puzzle_id', id).order('time_ms').limit(10);
+    const el = $('board');
+    if (!el) return;
+    el.innerHTML = data?.length
+      ? data.map((f) => `<li><span>${esc(f.nickname)}</span><b>${fmt(f.time_ms)}</b></li>`).join('')
+      : `<li class="muted">No one has found it yet.</li>`;
+  }
+
+  const { data: p } = await sb.from('puzzles').select('id,creator,difficulty').eq('id', id).maybeSingle();
+  if (!$('start')) return;
+  if (!p) {
+    $('wrap').innerHTML = `<p class="err">This puzzle doesn't exist (yet).</p>`;
+    return;
+  }
+  $('by').textContent = `Hidden by ${p.creator} · ${p.difficulty}`;
+  loadBoard();
+
+  const pic = $('pic');
+  pic.src = imgUrl(id);
+  try { await pic.decode(); } catch { /* still try */ }
+  const go = $('go');
+  go.disabled = false;
+  go.textContent = '▶ Start';
+
+  const tick = () => {
+    const el = $('timer');
+    if (!running || !el) return;
+    el.textContent = fmt(performance.now() - t0 + misses * MISS_PENALTY_MS);
+    raf = requestAnimationFrame(tick);
+  };
+
+  go.onclick = () => {
+    myName = $('name').value.trim() || 'Anonymous';
+    setName(myName);
+    $('start').remove();
+    pic.classList.remove('veiled');
+    t0 = performance.now();
+    running = true;
+    tick();
+  };
+
+  pic.addEventListener('click', async (e) => {
+    if (!running || busy) return;
+    const rect = pic.getBoundingClientRect();
+    const gx = (e.clientX - rect.left) / rect.width;
+    const gy = (e.clientY - rect.top) / rect.height;
+    const timeMs = Math.round(performance.now() - t0 + misses * MISS_PENALTY_MS);
+    busy = true;
+    myTime = Math.max(timeMs, 300);
+    const { data, error } = await sb.rpc('guess', { p_puzzle: id, p_x: gx, p_y: gy, p_nickname: myName, p_time_ms: timeMs, p_misses: misses });
+    busy = false;
+    if (error) { toast('Network hiccup — tap again'); return; }
+    const wrap = $('wrap');
+    if (!data.found) {
+      misses++;
+      $('miss').textContent = `❌ ${misses} · +${misses * 2}s`;
+      const x = document.createElement('div');
+      x.className = 'miss-mark';
+      x.style.left = gx * 100 + '%';
+      x.style.top = gy * 100 + '%';
+      x.textContent = '✕';
+      wrap.appendChild(x);
+      setTimeout(() => x.remove(), 700);
+      return;
+    }
+    running = false;
+    cancelAnimationFrame(raf);
+    $('timer').textContent = fmt(timeMs);
+    wrap.appendChild(ringAt(data.x, data.y, data.size, 'found'));
+    $('after').innerHTML = `
+      <div class="result">
+        <h2>🎉 Found it in ${fmt(timeMs)}!</h2>
+        <p>You're <b>#${data.rank}</b> of ${data.total} spotter${data.total > 1 ? 's' : ''}${misses ? ` · ${misses} miss${misses > 1 ? 'es' : ''}` : ''}.</p>
+        <div class="row">
+          <a class="btn primary" href="#/new">📸 Hide your own</a>
+          <button class="btn" id="challenge">🔗 Challenge a friend</button>
+          <a class="btn" href="#/">🏠 More puzzles</a>
+        </div>
+      </div>`;
+    $('challenge').onclick = async () => {
+      const link = location.href;
+      const text = `I spotted the Merlion in ${fmt(timeMs)} — can you beat me? 🦁`;
+      if (navigator.share) navigator.share({ title: 'Spot the Merlion', text, url: link }).catch(() => {});
+      else { try { await navigator.clipboard.writeText(`${text} ${link}`); toast('Challenge copied!'); } catch { toast(link); } }
+    };
+    $('after').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+}
