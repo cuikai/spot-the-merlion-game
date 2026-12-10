@@ -174,3 +174,55 @@ begin
   alter publication supabase_realtime add table public.finds;
 exception when duplicate_object then null;
 end $$;
+
+-- v2: rank and count by player, not by attempt.
+-- Same nickname (case-insensitive) = same player, ranked by their best time; each "Anonymous" counts separately.
+create or replace function public.guess(
+  p_puzzle uuid, p_x real, p_y real, p_nickname text, p_time_ms int, p_misses int default 0
+)
+returns json
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  s puzzle_secrets%rowtype;
+  v_dist real;
+  v_time int := greatest(coalesce(p_time_ms, 0), 300);
+  v_name text := left(coalesce(nullif(trim(p_nickname), ''), 'Anonymous'), 20);
+  v_my int;
+  v_rank int;
+  v_total int;
+begin
+  select * into s from puzzle_secrets where puzzle_id = p_puzzle;
+  if not found then
+    raise exception 'puzzle not found';
+  end if;
+
+  v_dist := sqrt(power(p_x - s.x, 2) + power((p_y - s.y) / s.aspect, 2));
+  if v_dist > s.size * 0.65 then
+    return json_build_object('found', false);
+  end if;
+
+  insert into finds (puzzle_id, nickname, time_ms, misses)
+  values (p_puzzle, v_name, v_time, greatest(coalesce(p_misses, 0), 0));
+
+  if lower(v_name) = 'anonymous' then
+    v_my := v_time;
+  else
+    select min(time_ms) into v_my from finds where puzzle_id = p_puzzle and lower(nickname) = lower(v_name);
+  end if;
+
+  with best as (
+    select case when lower(nickname) = 'anonymous' then 'anon#' || id::text else lower(nickname) end as player,
+           min(time_ms) as t
+    from finds where puzzle_id = p_puzzle
+    group by 1
+  )
+  select count(*), count(*) filter (where t < v_my) + 1 into v_total, v_rank from best;
+
+  return json_build_object('found', true, 'x', s.x, 'y', s.y, 'size', s.size, 'rank', v_rank, 'total', v_total);
+end;
+$$;
+revoke all on function public.guess(uuid, real, real, text, int, int) from public;
+grant execute on function public.guess(uuid, real, real, text, int, int) to anon, authenticated;

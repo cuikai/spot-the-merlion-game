@@ -13,6 +13,19 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const fmt = (ms) => (ms / 1000).toFixed(1) + 's';
 const $ = (id) => document.getElementById(id);
 
+// Same nickname (case-insensitive) = same player: keep only their best time. Each "Anonymous" stays separate.
+function bestPerPlayer(rows, n) {
+  const seen = new Set();
+  const out = [];
+  for (const r of rows || []) {
+    const key = (r.nickname || '').trim().toLowerCase();
+    if (key !== 'anonymous') { if (seen.has(key)) continue; seen.add(key); }
+    out.push(r);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
 function getName() { try { return localStorage.getItem('stm_name') || ''; } catch { return ''; } }
 function setName(n) { try { localStorage.setItem('stm_name', n); } catch { /* ignore */ } }
 
@@ -129,7 +142,7 @@ async function homeView() {
 
   const [pz, top] = await Promise.all([
     sb.from('puzzles').select('id,creator,difficulty,created_at,finds(count)').eq('ready', true).order('created_at', { ascending: false }).limit(24),
-    sb.from('finds').select('nickname,time_ms,puzzle_id').order('time_ms').limit(10),
+    sb.from('finds').select('nickname,time_ms,puzzle_id').order('time_ms').limit(300),
   ]);
   const grid = $('grid');
   if (!grid) return;
@@ -148,7 +161,7 @@ async function homeView() {
     location.hash = '#/p/' + puzzles[Math.floor(Math.random() * puzzles.length)].id;
   };
   grid.onclick = (e) => { if (e.target.closest('.card')) autoStart = true; };
-  const rows = top.data || [];
+  const rows = bestPerPlayer(top.data, 10);
   $('board').innerHTML = rows.length
     ? rows.map((f) => `<li><a href="#/p/${f.puzzle_id}">${esc(f.nickname)}</a><b>${fmt(f.time_ms)}</b></li>`).join('')
     : `<li class="muted">Nobody yet — go set the record.</li>`;
@@ -336,7 +349,8 @@ async function playView(id) {
   cleanup = () => { cancelAnimationFrame(raf); sb.removeChannel(channel); };
 
   async function loadBoard() {
-    const { data } = await sb.from('finds').select('nickname,time_ms,misses').eq('puzzle_id', id).order('time_ms').limit(10);
+    const { data: all } = await sb.from('finds').select('nickname,time_ms,misses').eq('puzzle_id', id).order('time_ms').limit(300);
+    const data = bestPerPlayer(all, 10);
     const el = $('board');
     if (!el) return;
     el.innerHTML = data?.length
