@@ -57,6 +57,7 @@ function bindChip() {
 
 // The photo picker opens straight from any "Hide" button (direct user tap, works on iOS/Android).
 let pendingFile = null;
+let autoStart = false; // set when the player picked a puzzle from inside the app: skip the Start screen
 function pickerHtml(label, cls = 'btn primary big file') {
   return `<label class="${cls}">📸 ${label}<input type="file" accept="image/*" class="pick"></label>`;
 }
@@ -142,9 +143,11 @@ async function homeView() {
       </a>`).join('');
 
   $('random').onclick = () => {
-    if (puzzles.length) location.hash = '#/p/' + puzzles[Math.floor(Math.random() * puzzles.length)].id;
-    else location.hash = '#/new';
+    if (!puzzles.length) { location.hash = '#/new'; return; }
+    autoStart = true;
+    location.hash = '#/p/' + puzzles[Math.floor(Math.random() * puzzles.length)].id;
   };
+  grid.onclick = (e) => { if (e.target.closest('.card')) autoStart = true; };
   const rows = top.data || [];
   $('board').innerHTML = rows.length
     ? rows.map((f) => `<li><a href="#/p/${f.puzzle_id}">${esc(f.nickname)}</a><b>${fmt(f.time_ms)}</b></li>`).join('')
@@ -293,7 +296,17 @@ function ringAt(x, y, size, cls = '') {
 }
 
 // ---------- play (find) ----------
+async function randomPuzzle(excludeId) {
+  const { data } = await sb.from('puzzles').select('id').eq('ready', true).order('created_at', { ascending: false }).limit(60);
+  const ids = (data || []).map((p) => p.id).filter((x) => x !== excludeId);
+  if (!ids.length) { location.hash = '#/'; return; }
+  autoStart = true;
+  location.hash = '#/p/' + ids[Math.floor(Math.random() * ids.length)];
+}
+
 async function playView(id) {
+  const auto = autoStart;
+  autoStart = false;
   $app.innerHTML = `
     <a class="back" href="#/">← Home</a>
     <div class="hud"><span id="timer">0.0s</span><span id="miss"></span></div>
@@ -338,8 +351,7 @@ async function playView(id) {
     return;
   }
   $('by').textContent = `Hidden by ${p.creator}`;
-  $('go').insertAdjacentHTML('afterend', nameChip());
-  bindChip();
+  if (!auto) { $('go').insertAdjacentHTML('afterend', nameChip()); bindChip(); }
   loadBoard();
 
   const pic = $('pic');
@@ -364,6 +376,7 @@ async function playView(id) {
     running = true;
     tick();
   };
+  if (auto) go.onclick();
 
   pic.addEventListener('click', async (e) => {
     if (!running || busy) return;
@@ -400,10 +413,11 @@ async function playView(id) {
         <div class="row">
           ${pickerHtml('Hide your own', 'btn primary file-inline')}
           <button class="btn" id="challenge">🔗 Challenge a friend</button>
-          <a class="btn" href="#/">🏠 More puzzles</a>
+          <button class="btn" id="next">🎲 Next one</button>
         </div>
       </div>`;
     bindPicker();
+    $('next').onclick = () => randomPuzzle(id);
     $('challenge').onclick = async () => {
       const link = location.href;
       const text = `I spotted the Merlion in ${fmt(timeMs)} — can you beat me? 🦁`;
