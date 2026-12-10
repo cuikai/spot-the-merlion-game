@@ -16,6 +16,62 @@ const $ = (id) => document.getElementById(id);
 function getName() { try { return localStorage.getItem('stm_name') || ''; } catch { return ''; } }
 function setName(n) { try { localStorage.setItem('stm_name', n); } catch { /* ignore */ } }
 
+// Auto nickname so nobody has to type anything. Tap the chip to change it.
+const ADJ = ['Kopi', 'Kaya', 'Chili', 'Laksa', 'Satay', 'Durian', 'Pandan', 'Milo', 'Teh', 'Prata', 'Rojak', 'Chendol'];
+const ANI = ['Otter', 'Tiger', 'Hornbill', 'Pangolin', 'Macaque', 'Kingfisher', 'Lion', 'Gecko', 'Turtle', 'Peacock'];
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+let sessionName = '';
+function playerName() {
+  if (sessionName) return sessionName;
+  let n = getName();
+  if (!n) { n = `${pick(ADJ)} ${pick(ANI)} ${Math.floor(Math.random() * 90 + 10)}`; setName(n); }
+  sessionName = n;
+  return n;
+}
+function nameChip() { return `<button type="button" class="chip" id="chip">🙂 ${esc(playerName())} <span>✎</span></button>`; }
+function bindChip() {
+  const c = $('chip');
+  if (!c) return;
+  c.onclick = () => {
+    const inp = document.createElement('input');
+    inp.className = 'chip-input';
+    inp.maxLength = 20;
+    inp.value = playerName();
+    c.replaceWith(inp);
+    inp.focus();
+    inp.select();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      const v = inp.value.trim();
+      if (v) { sessionName = v; setName(v); }
+      inp.insertAdjacentHTML('afterend', nameChip());
+      inp.remove();
+      bindChip();
+    };
+    inp.onblur = finish;
+    inp.onkeydown = (e) => { if (e.key === 'Enter') finish(); };
+  };
+}
+
+// The photo picker opens straight from any "Hide" button (direct user tap, works on iOS/Android).
+let pendingFile = null;
+function pickerHtml(label, cls = 'btn primary big file') {
+  return `<label class="${cls}">📸 ${label}<input type="file" accept="image/*" class="pick"></label>`;
+}
+function bindPicker() {
+  document.querySelectorAll('.pick').forEach((i) => {
+    i.onchange = (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      pendingFile = f;
+      if (location.hash.startsWith('#/new')) route();
+      else location.hash = '#/new';
+    };
+  });
+}
+
 function toast(msg) {
   const t = $('toast');
   t.textContent = msg;
@@ -50,10 +106,15 @@ async function homeView() {
       <h1>Spot the Merlion</h1>
       <p class="tag">Snap a photo. Hide a Merlion.<br>Who finds it fastest?</p>
       <div class="cta">
-        <a class="btn primary big" href="#/new">📸 Hide a Merlion</a>
+        ${pickerHtml('Hide a Merlion', 'btn primary big file-inline')}
         <button class="btn big" id="random">🎲 Find one now</button>
       </div>
+      ${nameChip()}
     </header>
+    <section class="scan">
+      <img id="siteqr" alt="QR code to play">
+      <p><b>Scan to play</b><br>Pick a photo from your phone and hide a Merlion in it.</p>
+    </section>
     <section>
       <h2>Fresh puzzles</h2>
       <div class="grid" id="grid"><p class="muted">Loading…</p></div>
@@ -62,6 +123,9 @@ async function homeView() {
       <h2>🏆 Fastest spotters</h2>
       <ol class="board" id="board"><li class="muted">Loading…</li></ol>
     </section>`;
+  bindPicker();
+  bindChip();
+  qrDataUrl(location.origin + location.pathname, 360).then((u) => { const q = $('siteqr'); if (q && u) q.src = u; });
 
   const [pz, top] = await Promise.all([
     sb.from('puzzles').select('id,creator,difficulty,created_at,finds(count)').eq('ready', true).order('created_at', { ascending: false }).limit(24),
@@ -75,7 +139,7 @@ async function homeView() {
   else grid.innerHTML = puzzles.map((p) => `
       <a class="card" href="#/p/${p.id}">
         <img loading="lazy" src="${imgUrl(p.id)}" alt="Puzzle by ${esc(p.creator)}">
-        <span><b>${esc(p.creator)}</b> · ${esc(p.difficulty)} · found ${p.finds?.[0]?.count ?? 0}×</span>
+        <span><b>${esc(p.creator)}</b> · found ${p.finds?.[0]?.count ?? 0}×</span>
       </a>`).join('');
 
   $('random').onclick = () => {
@@ -90,107 +154,82 @@ async function homeView() {
 
 // ---------- hide (create) ----------
 function newView() {
-  let diff = 'normal';
-  let photo = null;
-  let current = null; // { canvas, id, p }
-
-  $app.innerHTML = `
-    <a class="back" href="#/">← Home</a>
-    <h1>Hide a Merlion</h1>
-    <label class="field">Your name
-      <input id="name" maxlength="20" placeholder="Your name" value="${esc(getName())}">
-    </label>
-    <div class="field">Difficulty
-      <div class="seg" id="seg">
-        ${['easy', 'normal', 'hard'].map((d) => `<button type="button" data-d="${d}" class="${d === diff ? 'on' : ''}">${d[0].toUpperCase() + d.slice(1)}</button>`).join('')}
-      </div>
-    </div>
-    <label class="btn primary big file">📸 Take or choose a photo
-      <input type="file" id="file" accept="image/*">
-    </label>
-    <div id="stage"></div>`;
-
+  const file = pendingFile;
+  pendingFile = null;
+  let current = null; // { canvas, id }
+  $app.innerHTML = `<a class="back" href="#/">← Home</a><div id="stage"></div>`;
   const stage = $('stage');
-  $('seg').onclick = (e) => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    diff = b.dataset.d;
-    [...$('seg').children].forEach((x) => x.classList.toggle('on', x === b));
-    if (photo) hide();
-  };
-  $('file').onchange = async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
-    try {
-      photo = await loadImage(f);
-      await hide();
-    } catch (err) {
-      stage.innerHTML = `<p class="err">${esc(err.message)}</p>`;
-    }
-  };
+
+  if (!file) {
+    stage.innerHTML = `<h1>Hide a Merlion</h1>${pickerHtml('Choose a photo')}`;
+    bindPicker();
+    return;
+  }
+
+  let photo = null;
+  stage.innerHTML = `<p class="working">Hiding the Merlion…</p>`;
+  loadImage(file).then((im) => { photo = im; hide(); }).catch((err) => {
+    stage.innerHTML = `<p class="err">${esc(err.message)}</p>${pickerHtml('Choose another photo')}`;
+    bindPicker();
+  });
 
   async function hide() {
-    stage.innerHTML = `<p class="muted">Cartoonizing &amp; hiding the Merlion…</p>`;
-    const name = $('name').value.trim() || 'Anonymous';
-    setName(name);
+    stage.innerHTML = `<p class="working">Hiding the Merlion…</p>`;
     const { w, h } = fitSize(photo.naturalWidth || photo.width, photo.naturalHeight || photo.height);
-    const { data: p, error } = await sb.rpc('create_puzzle', { p_creator: name, p_aspect: w / h, p_difficulty: diff });
-    if (error || !p) { stage.innerHTML = `<p class="err">Couldn't create puzzle: ${esc(error?.message)}</p>`; return; }
+    const { data: p, error } = await sb.rpc('create_puzzle', { p_creator: playerName(), p_aspect: w / h, p_difficulty: 'normal' });
+    if (error || !p) { stage.innerHTML = `<p class="err">Something went wrong — try again.</p>${pickerHtml('Choose a photo')}`; bindPicker(); return; }
     await merlionReady;
     await new Promise((r) => setTimeout(r, 30)); // let the "working" text paint
     const canvas = compose(photo, w, h, p);
-    current = { canvas, id: p.id, p };
+    current = { canvas, id: p.id };
 
     stage.innerHTML = `
+      <h2 class="center">The Merlion is hiding in here somewhere 👀</h2>
       <div class="pic-wrap" id="prev"></div>
       <div class="row">
-        <button class="btn" id="peek">👀 Peek</button>
-        <button class="btn" id="again">🔀 Hide elsewhere</button>
-        <button class="btn primary" id="publish">🚀 Publish &amp; share</button>
+        <button class="btn" id="again">🔀 Move it</button>
+        <button class="btn primary big" id="publish">🚀 Publish</button>
       </div>`;
-    const prev = $('prev');
-    prev.appendChild(canvas);
+    $('prev').appendChild(canvas);
     $('again').onclick = hide;
-    $('peek').onclick = () => {
-      if (prev.querySelector('.ring')) return;
-      const ring = ringAt(p.x, p.y, p.size);
-      prev.appendChild(ring);
-      setTimeout(() => ring.remove(), 1500);
-    };
     $('publish').onclick = publish;
   }
 
   async function publish() {
     const btn = $('publish');
     btn.disabled = true;
-    btn.textContent = 'Uploading…';
+    btn.textContent = 'Publishing…';
     const { canvas, id } = current;
     const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
     const up = await sb.storage.from(BUCKET).upload(`${id}.jpg`, blob, { contentType: 'image/jpeg', upsert: false });
-    if (up.error) { btn.disabled = false; btn.textContent = '🚀 Publish & share'; toast('Upload failed: ' + up.error.message); return; }
-    const rd = await sb.rpc('mark_ready', { p_id: id });
-    if (rd.error || !rd.data) { toast('Publish failed, try again'); btn.disabled = false; return; }
+    const rd = up.error ? null : await sb.rpc('mark_ready', { p_id: id });
+    if (up.error || rd.error || !rd.data) { btn.disabled = false; btn.textContent = '🚀 Publish'; toast('Upload failed — tap Publish again'); return; }
 
     const link = `${location.origin}${location.pathname}#/p/${id}`;
     stage.innerHTML = `
       <div class="share">
-        <h2>Your Merlion is hidden! 🎉</h2>
+        <h2>Hidden! Now challenge your friends 🎉</h2>
         <img id="qr" alt="QR code" class="qr">
-        <input class="link" readonly value="${esc(link)}">
         <div class="row">
-          <button class="btn primary" id="copy">🔗 Copy link</button>
-          ${navigator.share ? '<button class="btn" id="native">📤 Share</button>' : ''}
-          <a class="btn" href="#/new" id="another">➕ Hide another</a>
+          <button class="btn primary big" id="native">📤 Share</button>
+          ${pickerHtml('Hide another', 'btn file-inline')}
+          <a class="btn" href="#/">🏠 Home</a>
         </div>
       </div>`;
-    $('copy').onclick = async () => { try { await navigator.clipboard.writeText(link); toast('Link copied!'); } catch { toast(link); } };
-    if ($('native')) $('native').onclick = () => navigator.share({ title: 'Spot the Merlion', text: 'Can you spot my hidden Merlion? 🦁', url: link }).catch(() => {});
-    $('another').onclick = (e) => { e.preventDefault(); route(); };
-    try {
-      const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
-      $('qr').src = await QR.toDataURL(link, { margin: 1, width: 240 });
-    } catch { $('qr')?.remove(); }
+    bindPicker();
+    $('native').onclick = async () => {
+      if (navigator.share) { navigator.share({ title: 'Spot the Merlion', text: 'Can you spot my hidden Merlion? 🦁', url: link }).catch(() => {}); return; }
+      try { await navigator.clipboard.writeText(link); toast('Link copied!'); } catch { toast(link); }
+    };
+    qrDataUrl(link, 240).then((u) => { const q = $('qr'); if (!q) return; if (u) q.src = u; else q.remove(); });
   }
+}
+
+async function qrDataUrl(text, width) {
+  try {
+    const QR = (await import('https://cdn.jsdelivr.net/npm/qrcode@1.5.4/+esm')).default;
+    return await QR.toDataURL(text, { margin: 1, width });
+  } catch { return null; }
 }
 
 function loadImage(file) {
@@ -265,7 +304,6 @@ async function playView(id) {
         <h2>Find the Merlion!</h2>
         <p id="by" class="muted"></p>
         <p>Tap it as fast as you can. Wrong taps cost +2s.</p>
-        <input id="name" maxlength="20" placeholder="Your name" value="${esc(getName())}">
         <button class="btn primary big" id="go" disabled>Loading…</button>
       </div>
     </div>
@@ -300,7 +338,9 @@ async function playView(id) {
     $('wrap').innerHTML = `<p class="err">This puzzle doesn't exist (yet).</p>`;
     return;
   }
-  $('by').textContent = `Hidden by ${p.creator} · ${p.difficulty}`;
+  $('by').textContent = `Hidden by ${p.creator}`;
+  $('go').insertAdjacentHTML('afterend', nameChip());
+  bindChip();
   loadBoard();
 
   const pic = $('pic');
@@ -318,8 +358,7 @@ async function playView(id) {
   };
 
   go.onclick = () => {
-    myName = $('name').value.trim() || 'Anonymous';
-    setName(myName);
+    myName = playerName();
     $('start').remove();
     pic.classList.remove('veiled');
     t0 = performance.now();
@@ -360,11 +399,12 @@ async function playView(id) {
         <h2>🎉 Found it in ${fmt(timeMs)}!</h2>
         <p>You're <b>#${data.rank}</b> of ${data.total} spotter${data.total > 1 ? 's' : ''}${misses ? ` · ${misses} miss${misses > 1 ? 'es' : ''}` : ''}.</p>
         <div class="row">
-          <a class="btn primary" href="#/new">📸 Hide your own</a>
+          ${pickerHtml('Hide your own', 'btn primary file-inline')}
           <button class="btn" id="challenge">🔗 Challenge a friend</button>
           <a class="btn" href="#/">🏠 More puzzles</a>
         </div>
       </div>`;
+    bindPicker();
     $('challenge').onclick = async () => {
       const link = location.href;
       const text = `I spotted the Merlion in ${fmt(timeMs)} — can you beat me? 🦁`;
