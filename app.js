@@ -106,15 +106,14 @@ async function homeView() {
       <h1>Spot the Merlion</h1>
       <p class="tag">Snap a photo. Hide a Merlion.<br>Who finds it fastest?</p>
       <div class="cta">
-        ${pickerHtml('Hide a Merlion', 'btn primary big file-inline')}
+        <div class="hide-wrap">
+          ${pickerHtml('Hide a Merlion', 'btn primary big file-inline')}
+          <div class="qr-pop"><img id="hideqr" alt=""><span>Scan to hide one<br>with your phone</span></div>
+        </div>
         <button class="btn big" id="random">🎲 Find one now</button>
       </div>
       ${nameChip()}
     </header>
-    <section class="scan">
-      <img id="siteqr" alt="QR code to play">
-      <p><b>Scan to play</b><br>Pick a photo from your phone and hide a Merlion in it.</p>
-    </section>
     <section>
       <h2>Fresh puzzles</h2>
       <div class="grid" id="grid"><p class="muted">Loading…</p></div>
@@ -125,7 +124,7 @@ async function homeView() {
     </section>`;
   bindPicker();
   bindChip();
-  qrDataUrl(location.origin + location.pathname, 360).then((u) => { const q = $('siteqr'); if (q && u) q.src = u; });
+  qrDataUrl(location.origin + location.pathname + '#/new', 360).then((u) => { const q = $('hideqr'); if (q && u) q.src = u; });
 
   const [pz, top] = await Promise.all([
     sb.from('puzzles').select('id,creator,difficulty,created_at,finds(count)').eq('ready', true).order('created_at', { ascending: false }).limit(24),
